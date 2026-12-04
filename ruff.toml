@@ -1,0 +1,10 @@
+# 项目 lint 配置（仅用于本地代码核对；运行时不依赖 ruff）
+line-length = 120
+target-version = "py311"
+
+[lint]
+# B008: FastAPI 官方文档统一使用 Depends()/Body() 作为路由默认值
+ignore = ["B008"]
+
+[lint.per-file-ignores]
+"tests/*" = ["BLE001"]

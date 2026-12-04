@@ -1,0 +1,21 @@
+services:
+  slot-migration-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: redis-slot-migration-drill:1.0.0
+    container_name: redis-slot-migration-drill
+    # 双节点演练：一个 FastAPI 进程内模拟 node-a（源）/ node-b（目标），
+    # 两个节点各自持有独立的 SQLite 库存文件（见命名卷 /app/data）。
+    ports:
+      - "8000:8000"
+    environment:
+      DRILL_DATA_DIR: /app/data
+      SEED_ON_STARTUP: "1"
+    volumes:
+      - drill-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:
+    name: redis-slot-drill-data
