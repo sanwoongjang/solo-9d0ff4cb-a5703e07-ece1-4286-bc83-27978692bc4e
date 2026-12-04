@@ -18,12 +18,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import NODE_ROLES, NODE_SOURCE, NODE_TARGET
+from .config import NODE_ROLES, NODE_SOURCE, NODE_TARGET, replicate_key_delay
 from .models import (
     BlockedKey,
     Health,
@@ -63,6 +64,9 @@ class DrillError(Exception):
 class Drill:
     """双节点迁槽演练的门面（Facade）。一个实例对应一个数据目录。"""
 
+    #: 整槽复制收敛校验的最大轮数（并发写入不停歇时的兜底，正常 1~2 轮即收敛）
+    MAX_REPLICATE_ROUNDS = 100
+
     def __init__(self, data_dir: str | Path):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -70,8 +74,14 @@ class Drill:
         self.node_b = NodeStore(NODE_TARGET, self.data_dir / "node-b.sqlite3")
         self.control = ControlStore(self.data_dir / "control.sqlite3")
         self.lock = threading.RLock()
+        # 复位代际：每次 reset 在锁内 +1。进行中的整槽复制在每个写步骤前
+        # 核对代际，发现变化即中断，且不再触碰库存与台账。
+        self._reset_epoch = 0
         # 测试用：在快照构建中插入延时（秒），默认关闭。
         self.debug_snapshot_delay = 0.0
+        # 整槽复制每键之间的锁外延时（秒）：默认取环境变量
+        # DRILL_REPLICATE_KEY_DELAY（演练慢放开关，通常为 0）。
+        self.debug_replicate_key_delay = replicate_key_delay()
 
     # ------------------------------------------------------------------ lifecycle
     def close(self) -> None:
@@ -106,14 +116,22 @@ class Drill:
         with self.lock:
             return self._seed_locked()
 
-    def reset(self) -> dict[str, Any]:
-        """清空两个节点库存与台账、解除故障、重新灌样例。"""
+    def reset(self, reseed: bool = True) -> dict[str, Any]:
+        """清空两个节点库存与台账、解除故障；``reseed=True`` 时重新灌样例。
+
+        复位在锁内先递增复位代际 ``_reset_epoch``：进行中的整槽复制会在
+        下一个写步骤发现代际已变，立即以 ``replication_interrupted`` 中断，
+        且自复位完成起不再向库存或台账写入任何内容。
+        """
         with self.lock:
+            self._reset_epoch += 1
             self.node_a.reset_data()
             self.node_b.reset_data()
             self.control.reset()
             self.node_a.clear_faults()
             self.node_b.clear_faults()
+            if not reseed:
+                return {"reset": True, "reseeded": False}
             summary = self._seed_locked()
             return {"reset": True, **summary, "cluster_version": self.control.get_version()}
 
@@ -304,18 +322,96 @@ class Drill:
                 value_match=value_match,
             )
 
+    def _check_reset_epoch(self, epoch: int, slot: int, completed: int) -> None:
+        """整槽复制写步骤的锁内前哨：复位代际已变 -> 报中断（不写台账）。"""
+        if self._reset_epoch != epoch:
+            raise DrillError(
+                "replication_interrupted",
+                f"槽 {slot} 的整槽复制被演练复位中断：复位前已复制 {completed} 个键，"
+                "未完成的键已放弃；复位后的新现场请重新发起整槽复制。",
+                409,
+                {
+                    "slot": slot,
+                    "completed_keys": completed,
+                    "interrupted_by": "drill_reset",
+                },
+            )
+
+    def _slot_divergence_locked(self, slot: int) -> list[str]:
+        """锁内调用：源端该槽中、目标端缺失或值校验和不一致的键名列表。"""
+        divergent: list[str] = []
+        for row in self.node_a.list_slot(slot):
+            tgt = self.node_b.get_key(row.key)
+            if tgt is None or tgt.value_sha256 != row.value_sha256:
+                divergent.append(row.key)
+        return divergent
+
+    def _yield_between_keys(self) -> None:
+        """整槽复制每键之间的锁外让出点：清点/他槽迁移/复位在此插入。"""
+        if self.debug_replicate_key_delay > 0:
+            time.sleep(self.debug_replicate_key_delay)
+        else:
+            time.sleep(0)  # 主动让出调度，等待中的线程得以进入临界区
+
     def replicate_slot(self, slot: int) -> SlotBulkResult:
-        """整槽复制：把源端该槽的全部键逐个复制到目标（分步操作的批量入口）。"""
+        """整槽复制：源端该槽全部键复制到目标（分步操作的批量入口）。
+
+        不再全程持锁：每个键的复制是独立的锁内临界区，键与键之间释放锁，
+        因此清点、其他槽的迁移步骤与演练复位都能在整槽复制结束前完成。
+
+        收敛语义：每轮复制后做一轮锁内校验 —— 若复制期间同槽键被改写/
+        新增（写入先于复制完成生效），校验会发现目标端值已落后，随即再补
+        一轮，直到“源端仍有的每个键在目标端都有同值副本”才返回成功。
+
+        复位中断：复位会推进复位代际；本方法在每个写步骤前核对代际，
+        发现已复位即抛 ``replication_interrupted``（409），不再写库存/台账。
+        """
         validate_slot(slot)
         with self.lock:
-            keys = [row.key for row in self.node_a.list_slot(slot)]
-            results = [self.replicate_key(key) for key in keys]
-            return SlotBulkResult(
-                slot=slot,
-                action="replicate_slot",
-                attempted=len(keys),
-                succeeded=results,
-            )
+            epoch = self._reset_epoch
+        results: list[KeyOperationResult] = []
+        blocked: list[BlockedKey] = []
+        for _round in range(self.MAX_REPLICATE_ROUNDS):
+            with self.lock:
+                self._check_reset_epoch(epoch, slot, len(results))
+                keys = [row.key for row in self.node_a.list_slot(slot)]
+            for key in keys:
+                # 代际核对与该键复制在同一临界区：复位无法插在两者之间，
+                # 因此复位之后绝不会再有本次复制的写入落库。
+                with self.lock:
+                    self._check_reset_epoch(epoch, slot, len(results))
+                    try:
+                        results.append(self.replicate_key(key))
+                    except DrillError as exc:
+                        if exc.code != "source_key_missing":
+                            raise
+                        # 列键之后该键被并发删源（同槽写入先生效）：
+                        # 它已不属于“源端仍有的键”，跳过不视为失败。
+                        blocked.append(
+                            BlockedKey(
+                                key=key,
+                                reason=exc.code,
+                                message="复制期间该键已从源端删除（可能已被并发迁走），跳过",
+                            )
+                        )
+                self._yield_between_keys()
+            with self.lock:
+                self._check_reset_epoch(epoch, slot, len(results))
+                if not self._slot_divergence_locked(slot):
+                    return SlotBulkResult(
+                        slot=slot,
+                        action="replicate_slot",
+                        attempted=len(results) + len(blocked),
+                        succeeded=results,
+                        blocked=blocked,
+                    )
+        raise DrillError(
+            "replication_not_converged",
+            f"槽 {slot} 整槽复制 {self.MAX_REPLICATE_ROUNDS} 轮后仍未收敛"
+            "（同槽写入过于频繁）；已复制的键保持有效，请稍后重试。",
+            409,
+            {"slot": slot, "completed_keys": len(results)},
+        )
 
     def delete_source_slot(self, slot: int) -> SlotBulkResult:
         """整槽删源：逐键执行“目标有键才删”的守卫；未满足的键列入 blocked。"""

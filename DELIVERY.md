@@ -1,6 +1,6 @@
 # 交付报告：Redis Cluster 扩槽迁槽双节点演练
 
-- 交付日期：2026-12-03
+- 交付日期：2026-12-03；**第二轮迭代：2026-12-04（整槽复制并发优化，见第 6 节）**
 - 分支：`main`（工作区新增文件，未提交 git commit；见文末“交付核对”）
 - 形态：FastAPI 单服务 + Docker Compose；进程内模拟两个逻辑节点，各持一个 SQLite 库存
 - 入口：`docker compose up --build` 后访问 <http://localhost:8000/docs>
@@ -71,6 +71,8 @@
   4. 通过守卫后删源、版本 +1；若该槽源端已无键，台账置 `target_owned` 并记 `cutover_at`。
 - **整槽**端点逐键复用上述单键逻辑（RLock 可重入）：整槽删源把被守卫拦下的键
   汇总到 `blocked:[{key,reason,message}]`，已删的进 `succeeded`，不会因一个键未复制而中断。
+  **（第二轮）整槽复制改为逐键提交、键间释放全局锁**，不再全程持锁；带收敛校验与
+  复位中断，详见第 6 节。
 - 每次操作都写 `events` 流水（动作、结果、版本、槽、键、明细 JSON），
   `GET /api/audit/events` 可按槽/键回看，供值班审计。
 
@@ -146,6 +148,9 @@ bash scripts/smoke.sh                           # 27 项端到端断言
 ---
 
 ## 3. 实测结果（均为本机真实执行输出）
+
+> 注：本节为第一轮（2026-12-03）记录。第二轮整槽复制并发优化后的最新实测
+> （34/34 pytest、三场景演示 14/14、409 实测）见 **6.3 节**。
 
 ### 3.1 自动化测试：27/27 通过，且多轮稳定
 
@@ -280,6 +285,8 @@ normal slot example: 2007 source_owned {'source_only': 1, 'target_only': 0, 'bot
 
 ## 4. 环境限制与未完成项（如实说明）
 
+> 注：第 1–7 条为第一轮记录，仍全部适用；第二轮新增的说明见 **6.4 节**。
+
 1. **本沙箱没有 Docker**：`which docker/docker-compose/podman/nerdctl` 均无，
    无 `/var/run/docker.sock`、无 `dockerd`，当前用户无 sudo。因此
    **`docker compose up --build` 未在本环境实际执行**，Docker 镜像构建也未验证。
@@ -323,3 +330,156 @@ normal slot example: 2007 source_owned {'source_only': 1, 'target_only': 0, 'bot
   uvicorn → `scripts/smoke.sh` 27/27 PASS → `/docs` 与 `/` HTTP 200。
 - 验证用 uvicorn 进程已在核对完成后停止，8000 端口已释放，便于交付环境直接
   `docker compose up --build`（本沙箱无 Docker，compose 实际启动留待有 Docker 的环境）。
+
+---
+
+## 6. 第二轮迭代：整槽复制并发优化（2026-12-04）
+
+> 背景（需求原话要点）：复制大槽时，值班员还要清点和迁移其他槽 —— 优化
+> `/api/slots/{slot}/replicate`，让这些操作能在整槽复制结束前完成；
+> 同槽写入若先于复制完成生效，就按写入后的状态完成复制；复制期间也能完成复位，
+> 复位时未完成的旧复制须报中断，复位后不得再写库存或台账。
+
+### 6.1 需求对照与实现概览
+
+| 需求要点 | 实现位置 | 状态 |
+|---|---|---|
+| 清点、迁移其他槽能在整槽复制结束前完成 | `Drill.replicate_slot` 改为**逐键提交、键间释放全局锁**（`app/services.py`） | 已完成并实测 |
+| 同槽写入先于复制完成生效 → 按写入后状态完成 | 收敛校验循环：每轮复制后锁内校验 `_slot_divergence_locked`，不一致就补一轮 | 已完成并实测 |
+| 成功时源端仍有的每个键在目标端都有同值副本 | 最终校验在锁内通过才返回成功（键存在且 `value_sha256` 相同） | 已完成并实测 |
+| 沿用原响应格式 | 成功仍返回 `SlotBulkResult`（`slot/action/attempted/succeeded/blocked`），无并发时逐字段与第一轮一致 | 已完成并回归测试 |
+| 复制期间也能完成复位 | 复位与逐键复制交替持锁，复位在键间隙完成 | 已完成并实测 |
+| 复位时未完成的旧复制须报中断 | 复位代际 `_reset_epoch` + `409 replication_interrupted` | 已完成并实测 |
+| 复位后不得再写库存或台账 | 代际核对与写步骤在**同一临界区**；中断路径零写入 | 已完成并实测 |
+| Docker Compose 启动、/docs 演示 | compose 增加慢放开关（注释位）；/docs 端点 summary/description 更新 | 已完成（沙箱无 Docker，等效验证同第一轮） |
+| 试跑跨槽并发、同槽改值、复制中复位 | 新增 7 个 pytest 用例 + `scripts/demo_concurrent_replicate.py` 对真实服务 14 项断言 | 已实测通过 |
+
+### 6.2 实现说明
+
+**1) 逐键提交、键间让锁（解决“大槽复制阻塞一切”）**
+
+- 原实现：`replicate_slot` 在 `with self.lock:` 内一口气复制全部键，复制期间
+  清点、其他槽迁移、复位全部被全局锁挡住。
+- 现实现：每个键的复制是独立的锁内临界区（复用 `replicate_key`，RLock 可重入），
+  键与键之间在锁外 `_yield_between_keys()` 让出调度。清点、他槽复制/删源、
+  复位都在键间隙插入并完成。
+- 清点语义不变：单次清点仍全程持锁 + ATTACH 双库单读事务，三份名单仍来自同一时点；
+  整槽复制期间发起的清点，观察到的是“已复制键数逐键推进”的某个中间时点，依然自洽。
+
+**2) 同槽写入按写入后状态收敛**
+
+- 每轮复制后，在锁内做最终校验：源端该槽每个键，目标端须存在且 `value_sha256` 相同。
+- 校验不过就重新列键再复制一轮 —— 复制期间被改写的键（目标端是旧值）和期间新增的键
+  （目标端缺失）都会被补复制；直到校验通过才返回成功。因此**返回成功时，
+  “源端仍有的每个键在目标端都有同值副本”在锁内成立**。
+- 同槽删源也是一种“写入先生效”：列键之后某键被并发删源的，单键复制会遇
+  `source_key_missing`，整槽复制把该键记入 `blocked`（附原因）并跳过 —— 它已不属于
+  “源端仍有的键”，不影响成功返回（`attempted = len(succeeded) + len(blocked)`）。
+- 兜底：最多 `MAX_REPLICATE_ROUNDS = 100` 轮，极端“写入永不停歇”场景返回
+  `409 replication_not_converged`（演练场景不会触发；已复制的键保持有效）。
+
+**3) 复位中断（复位优先，旧复制零残留）**
+
+- 新增进程内复位代际 `Drill._reset_epoch`：复位在锁内 +1。路由层两条复位路径
+  （`reseed=true/false`）统一改走 `Drill.reset(reseed=...)`，修掉了第一轮中
+  `reseed=false` 绕过 `Drill.reset()` 直接清库的分支。
+- 整槽复制开始时记录代际；每个写步骤（列键、每键复制、最终校验）都在**同一临界区内**
+  先核对代际再动手。代际已变 → 抛 `DrillError("replication_interrupted", 409)`。
+- 因为“核对”与“写入”之间插不进复位，所以**复位完成后旧复制不会再有任何写入**；
+  中断路径本身也不写审计事件（复位后写台账即污染新现场）。
+- 中断响应（统一错误格式，真实抓取）：
+
+```json
+{
+  "error": "replication_interrupted",
+  "message": "槽 4877 的整槽复制被演练复位中断：复位前已复制 3 个键，未完成的键已放弃；复位后的新现场请重新发起整槽复制。",
+  "slot": 4877,
+  "completed_keys": 3,
+  "interrupted_by": "drill_reset"
+}
+```
+
+**4) 演练慢放开关（便于 /docs 演示）**
+
+- 新环境变量 `DRILL_REPLICATE_KEY_DELAY`（秒，默认 0）：整槽复制每键之间的锁外延时，
+  把大槽复制拉长成可观察的窗口；`docker-compose.yml` 已留注释位。测试代码用同名
+  实例属性 `debug_replicate_key_delay`（默认值取自该环境变量）。
+
+### 6.3 实测结果（均为本机真实执行输出）
+
+**自动化测试：35/35 通过，连续多轮稳定**
+
+新增 `tests/test_slot_replication_concurrency.py`（8 个用例：跨槽并发、同槽改值收敛、
+同槽并发删源跳过、复位中断+零残留、HTTP 409 端到端、响应格式回归、
+reseed=true/false 双路径中断）：
+
+```
+tests/test_slot_replication_concurrency.py ........        8 passed
+======================== 35 passed, 3 warnings in 13.53s ========================
+# 含原 27 个用例全部回归；多轮复跑结果一致（12.3s–13.5s）
+```
+
+**真实服务端到端（uvicorn 与容器 CMD 同构，`DRILL_REPLICATE_KEY_DELAY=0.1`）**
+
+- 回归：`scripts/smoke.py` **27/27 PASS**；`GET /docs` 200；OpenAPI 中整槽复制端点
+  已带新 summary/description。
+- `scripts/demo_concurrent_replicate.py` **14/14 PASS**，关键实测输出：
+
+```
+-- 场景 1：跨槽并发 —— 大槽复制期间完成他槽迁移与清点 --
+  PASS  他槽单键复制在整槽复制期间完成
+  PASS  他槽守卫删源在整槽复制期间完成
+  PASS  全量清点在整槽复制期间完成
+  PASS  上述操作完成时整槽复制仍在进行
+  PASS  整槽复制最终成功完成
+  INFO  他槽迁移+清点耗时 0.03s；整槽复制总耗时 1.76s
+-- 场景 2：同槽改值 —— 复制期间改写，按写入后的状态收敛 --
+  INFO  已在复制进行中改写 4 个同槽键的值
+  PASS  整槽复制成功结束（响应格式不变）
+  PASS  源端仍有的每个键在目标端都有同值副本
+  PASS  目标端保存的是改写后的新值
+-- 场景 3：复制中复位 —— 旧复制报中断，复位后不再写库存/台账 --
+  PASS  复位在整槽复制期间完成（无需等复制结束）
+  PASS  未完成的旧复制报 409 replication_interrupted
+  PASS  复位后目标端无旧复制残留（node-b 键数 0，node-a 重灌 21 键）
+  PASS  复位后台账无旧复制写入的新事件
+  PASS  复位后的新现场可重新整槽复制并成功
+  INFO  复位耗时 0.05s；旧复制在复位后报中断
+```
+
+（场景 1/2 的大槽为 16 键：4 个种子键 + 演示脚本追加的 12 个同 tag 键。）
+
+- curl 实测：后台 `POST /api/slots/4877/replicate` 进行中发起 `POST /api/drill/reset`，
+  复制请求返回 **409**（响应体见 6.2 节 JSON），复位 200。
+- `ruff check app tests scripts/smoke.py scripts/demo_concurrent_replicate.py`
+  → **All checks passed!**
+
+### 6.4 本轮未完成项与说明（如实）
+
+1. **本沙箱仍无 Docker**：`docker compose up --build` 未实际执行，等效验证方式同
+   第一轮（compose YAML 校验 + 与容器相同的 uvicorn CMD/环境变量起真实进程跑通全部
+   冒烟与演示）。compose 仅新增环境变量注释，不影响第一轮已验证的构建路径。
+2. **`attempted` 语义微调**：并发导致补复制或键被并发删源时，`attempted` =
+   键操作总次数（= `len(succeeded) + len(blocked)`，≥ 唯一键数）；无并发干扰时与
+   第一轮完全一致（= 源端键数），原有用例（`attempted == 4 / 3`）全部回归通过。
+3. **收敛循环以“写入终会停歇”为前提**：持续不断的同槽写入理论上会多轮补复制，
+   以 100 轮兜底（`replication_not_converged`）；演练与真实值班场景均不会触及。
+4. **复位代际是进程内计数**：与第一轮“同点锁作用域是单进程”的前提一致
+   （容器 CMD 固定单 uvicorn worker）；多副本部署需另做跨进程协调。
+5. 中断时 `completed_keys` 只统计本次调用已处理的键数，不含更早调用复制的键；
+   中断后已复制到目标端的键若早于复位，已被复位一并清空，无需额外补偿。
+6. 工作区改动仍**未创建 git commit**（按约定仅在用户要求时提交）。
+
+### 6.5 第二轮交付核对（改动清单）
+
+- 修改：`app/services.py`（`replicate_slot` 逐键化 + 收敛校验 + 复位代际、
+  `reset(reseed=...)` 统一、`debug_replicate_key_delay` 钩子）、
+  `app/main.py`（复位路由统一走 `Drill.reset`、整槽复制端点文档）、
+  `app/config.py`（`DRILL_REPLICATE_KEY_DELAY`）、
+  `docker-compose.yml`（慢放开关注释）、`README.md`（并发语义小节、API 表、测试说明）、
+  `DELIVERY.md`（本节）。
+- 新增：`tests/test_slot_replication_concurrency.py`（8 用例）、
+  `scripts/demo_concurrent_replicate.py`（三场景演示，纯标准库，可执行位已加）。
+- 最终验证顺序：ruff clean → `pytest tests/ -q` 35 passed（多轮复跑一致） →
+  慢放开关启动真实 uvicorn → smoke 27/27 PASS → 三场景演示 14/14 PASS →
+  curl 实测 409 → 停止服务、释放 8000 端口。

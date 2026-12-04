@@ -215,7 +215,14 @@ def create_app(drill: Drill | None = None) -> FastAPI:
         "/api/slots/{slot}/replicate",
         response_model=SlotBulkResult,
         tags=["03-迁槽步骤"],
-        summary="整槽步骤一：复制该槽源端全部键",
+        summary="整槽步骤一：复制该槽源端全部键（逐键提交，不阻塞清点/他槽迁移/复位）",
+        description=(
+            "逐键复制、键间释放全局锁：复制大槽期间，清点、其他槽的迁移步骤与"
+            "演练复位都可正常完成。复制期间同槽键被改写的，按写入后的值收敛——"
+            "返回成功时，源端仍有的每个键在目标端都有同值副本。"
+            "若复制期间发生复位，本次复制以 `409 replication_interrupted` 报中断，"
+            "复位后不会再写入库存或台账。"
+        ),
     )
     def replicate_slot(
         slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
@@ -237,18 +244,14 @@ def create_app(drill: Drill | None = None) -> FastAPI:
     @app.post(
         "/api/drill/reset",
         tags=["04-演练数据与故障"],
-        summary="清空并重新灌入样例数据（演练复位）",
+        summary="清空并重新灌入样例数据（演练复位；进行中的整槽复制将报中断）",
     )
     def reset_drill(
         payload: ResetRequest | None = Body(default=None),
         drill: Drill = Depends(get_drill),
     ) -> dict:
-        if payload is not None and not payload.reseed:
-            drill.node_a.reset_data()
-            drill.node_b.reset_data()
-            drill.control.reset()
-            return {"reset": True, "reseeded": False}
-        return drill.reset()
+        reseed = True if payload is None else payload.reseed
+        return drill.reset(reseed=reseed)
 
     @app.post("/api/drill/seed", tags=["04-演练数据与故障"], summary="幂等补齐样例键")
     def seed_drill(drill: Drill = Depends(get_drill)) -> dict:

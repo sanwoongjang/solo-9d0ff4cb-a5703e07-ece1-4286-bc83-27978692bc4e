@@ -97,7 +97,7 @@ curl -s -X DELETE $B/api/drill/faults
 | `GET /api/inventory/slots/{slot}` | 单槽同点清点 |
 | `POST /api/migration/replicate` | 复制单键 源→目标（不删源，幂等） |
 | `POST /api/migration/delete-source` | 删源单键；目标无键 → `409 target_key_missing`；可选 `require_value_match` |
-| `POST /api/slots/{slot}/replicate` | 整槽复制源端全部键 |
+| `POST /api/slots/{slot}/replicate` | 整槽复制源端全部键（逐键提交，不阻塞清点/他槽迁移/复位；复位则报 `409 replication_interrupted`） |
 | `POST /api/slots/{slot}/delete-source` | 整槽逐键守卫删源，未满足者列入 `blocked` |
 | `POST /api/drill/reset` | 清空库存/台账/故障并重新灌入 21 个样例键（17 个槽） |
 | `POST /api/drill/seed` | 幂等补齐样例键 |
@@ -119,12 +119,33 @@ curl -s -X DELETE $B/api/drill/faults
 槽位号使用与 Redis 一致的 CRC16（`CRC16(key) % 16384`，支持 `{hash tag}`），
 已用 `crc16("123456789")==0x31C3`、`KEYSLOT foo==12182`、`KEYSLOT hello==866` 核对。
 
+## 整槽复制的并发语义
+
+`POST /api/slots/{slot}/replicate` 针对“复制大槽时值班员还要清点和迁移其他槽”
+做了并发优化：
+
+1. **逐键提交、键间让锁**：整槽复制不再全程持全局锁，每个键的复制是独立的
+   锁内临界区，键与键之间释放锁。复制大槽期间，清点、其他槽的迁移步骤与
+   演练复位都能正常完成，不必等整槽复制结束。
+2. **同槽写入按写入后状态收敛**：每轮复制后在锁内校验“源端仍有的每个键在
+   目标端都有同值副本”。若复制期间同槽键被改写/新增（写入先于复制完成
+   生效），校验会发现目标端值已落后并自动补一轮，直到一致才返回成功。
+3. **复位可中断复制**：复位会推进复位代际；进行中的整槽复制在下一个写步骤
+   发现代际已变，立即以 `409 replication_interrupted` 报中断，且自复位完成起
+   不再向库存或台账写入任何内容。复位后的新现场可重新发起整槽复制。
+
+现场演示：以慢放开关启动服务（`DRILL_REPLICATE_KEY_DELAY=0.1`，
+compose 中已留注释位），在 /docs 发起整槽复制后并行操作其他接口，或运行
+`python3 scripts/demo_concurrent_replicate.py` 自动演示跨槽并发、同槽改值、
+复制中复位三个场景。
+
 ## 测试
 
 ```bash
 pip install -r requirements-dev.txt
-pytest tests/ -v          # 27 个用例：算法、流程、守卫、待查、并发交错、冒烟子进程
+pytest tests/ -v          # 35 个用例：算法、流程、守卫、待查、并发交错、整槽复制并发、冒烟子进程
 bash scripts/smoke.sh     # 对已启动服务的 27 项端到端断言
+python3 scripts/demo_concurrent_replicate.py   # 整槽复制三场景并发演示（需服务以 DRILL_REPLICATE_KEY_DELAY>0 启动）
 ruff check app tests scripts/smoke.py   # lint（B008 为 FastAPI Depends 惯用法，已配置忽略）
 ```
 

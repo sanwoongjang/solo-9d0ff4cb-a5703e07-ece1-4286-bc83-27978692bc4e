@@ -12,6 +12,9 @@ services:
     environment:
       DRILL_DATA_DIR: /app/data
       SEED_ON_STARTUP: "1"
+      # 演练慢放开关（秒）：调大后整槽复制逐键延时，便于在 /docs 观察
+      # “复制期间清点/他槽迁移/复位照常完成”的并发行为；生产演练保持 0。
+      DRILL_REPLICATE_KEY_DELAY: "0"
     volumes:
       - drill-data:/app/data
     restart: unless-stopped
